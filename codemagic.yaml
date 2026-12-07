@@ -1,0 +1,191 @@
+# Codemagic 构建配置 — 与 GitHub workflow（build-unsigned-ipa.yml）等价
+# 放在仓库根目录（与 RP-Hub-iOS-*.zip 同级），Codemagic 会自动识别。
+# 流程：找最新 zip → 解压 → 校验 Bundle ID → npm ci → 测试 → 构建 → cap sync → 未签名 archive → 打包 IPA
+
+workflows:
+  rp-hub-unsigned-ipa:
+    name: RP-Hub Unsigned IPA
+    instance_type: mac_mini_m1
+    max_build_duration: 60
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: 'main'
+          include: true
+          source: true
+        - pattern: 'master'
+          include: true
+          source: true
+    scripts:
+      - name: Unzip and locate project
+        script: |
+          set -euo pipefail
+          ZIPFILE="$(ls -t "$CM_BUILD_DIR"/RP-Hub-iOS-*.zip 2>/dev/null | head -n1)"
+          if [ -z "$ZIPFILE" ]; then
+            echo "No RP-Hub-iOS-*.zip found in repository root."
+            ls -la "$CM_BUILD_DIR"
+            exit 1
+          fi
+          echo "Using: $(basename "$ZIPFILE")"
+          TARGET_DIR="$CM_BUILD_DIR/rphub-source"
+          rm -rf "$TARGET_DIR"
+          mkdir -p "$TARGET_DIR"
+          export ZIPFILE TARGET_DIR
+          python3 <<"PYTHON"
+          import os, zipfile
+          from pathlib import Path
+          target = Path(os.environ["TARGET_DIR"]).resolve()
+          with zipfile.ZipFile(os.environ["ZIPFILE"]) as archive:
+              for entry in archive.infolist():
+                  dest = (target / entry.filename).resolve()
+                  if not dest.is_relative_to(target):
+                      raise SystemExit(f"Invalid ZIP path: {entry.filename}")
+              archive.extractall(target)
+          PYTHON
+          PROJECT_DIR="$TARGET_DIR/RP-Hub-iOS"
+          for file in package.json package-lock.json capacitor.config.json \
+            ios/App/App.xcodeproj/project.pbxproj \
+            ios/App/CapApp-SPM/Package.swift; do
+            if [ ! -f "$PROJECT_DIR/$file" ]; then
+              echo "Missing expected source file: $PROJECT_DIR/$file"
+              find "$TARGET_DIR" -maxdepth 4 -type f -print | sort
+              exit 1
+            fi
+          done
+          echo "PROJECT_DIR=$PROJECT_DIR" >> $CM_ENV
+          echo "Project directory: $PROJECT_DIR"
+
+      - name: Setup Node 22
+        script: |
+          set -uo pipefail
+          export NVM_DIR="$HOME/.nvm"
+          if [ -s "$NVM_DIR/nvm.sh" ]; then
+            . "$NVM_DIR/nvm.sh"
+            nvm install 22 >/dev/null 2>&1 || true
+            nvm use 22 >/dev/null 2>&1 || true
+            echo "PATH=$PATH" >> $CM_ENV
+          fi
+          xcodebuild -version
+          node --version
+          npm --version
+          NODE_MAJOR="$(node -p "process.versions.node.split('.')[0]")"
+          if [ "$NODE_MAJOR" -lt 20 ]; then
+            echo "Node >= 20 is required, got $(node --version)"
+            exit 1
+          fi
+
+      - name: Validate bundle IDs
+        script: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          test -f "ios/App/App.xcodeproj/xcshareddata/xcschemes/App.xcscheme" || {
+            echo "Shared Xcode scheme is missing"
+            exit 1
+          }
+          APP_ID="$(node -p "require('./capacitor.config.json').appId")"
+          PBX_IDS="$(grep -oE 'PRODUCT_BUNDLE_IDENTIFIER = [^;]+' \
+            "ios/App/App.xcodeproj/project.pbxproj" \
+            | sed -E 's/.*= //' | tr -d '"' | sort -u | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+          echo "Capacitor appId: $APP_ID"
+          echo "Xcode bundle IDs: $PBX_IDS"
+          [ "$PBX_IDS" = "$APP_ID" ] || {
+            echo "Bundle ID mismatch between capacitor.config.json and project.pbxproj"
+            exit 1
+          }
+          echo "APP_VERSION=$(node -p "require('./package.json').version")" >> $CM_ENV
+
+      - name: Normalize npm lockfile registry and install
+        script: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          npm config set registry https://registry.npmjs.org
+          node <<'NODE'
+          const fs = require('fs');
+          const file = 'package-lock.json';
+          const lock = JSON.parse(fs.readFileSync(file, 'utf8'));
+          let changed = 0;
+          for (const pkg of Object.values(lock.packages || {})) {
+            if (pkg && typeof pkg.resolved === 'string') {
+              const next = pkg.resolved
+                .replace(/^https?:\/\/mirrors\.tencent\.com\/npm\//, 'https://registry.npmjs.org/')
+                .replace(/^http:\/\/registry\.npmjs\.org\//, 'https://registry.npmjs.org/');
+              if (next !== pkg.resolved) {
+                pkg.resolved = next;
+                changed++;
+              }
+            }
+          }
+          fs.writeFileSync(file, JSON.stringify(lock, null, 2) + '\n');
+          console.log(`Normalized ${changed} lockfile URLs`);
+          NODE
+          if grep -q 'mirrors.tencent.com' package-lock.json; then
+            echo "The lockfile still contains mirrors.tencent.com URLs"
+            exit 1
+          fi
+          npm ci --no-audit --no-fund --registry=https://registry.npmjs.org
+
+      - name: Run tests
+        script: |
+          cd "$PROJECT_DIR"
+          npm test
+
+      - name: Build web assets
+        script: |
+          cd "$PROJECT_DIR"
+          npm run build
+
+      - name: Sync Capacitor iOS
+        script: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          npx --no-install cap sync ios
+          test -f "ios/App/App/public/index.html"
+
+      - name: Resolve Swift packages
+        script: |
+          cd "$PROJECT_DIR"
+          xcodebuild -resolvePackageDependencies \
+            -project "ios/App/App.xcodeproj" \
+            -scheme App \
+            -derivedDataPath "$CM_BUILD_DIR/DerivedData" \
+            -clonedSourcePackagesDirPath "$CM_BUILD_DIR/SourcePackages"
+
+      - name: Archive unsigned app
+        script: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          xcodebuild \
+            -project "ios/App/App.xcodeproj" \
+            -scheme App \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$CM_BUILD_DIR/RP-Hub.xcarchive" \
+            -derivedDataPath "$CM_BUILD_DIR/DerivedData" \
+            -clonedSourcePackagesDirPath "$CM_BUILD_DIR/SourcePackages" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY='' \
+            DEVELOPMENT_TEAM='' \
+            archive
+
+      - name: Package unsigned IPA
+        script: |
+          set -euo pipefail
+          APP="$(find "$CM_BUILD_DIR/RP-Hub.xcarchive/Products/Applications" \
+            -maxdepth 1 -type d -name '*.app' -print -quit)"
+          [ -n "$APP" ] || {
+            echo "No .app was found in the archive"
+            exit 1
+          }
+          STAGE="$CM_BUILD_DIR/ipa-stage"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/Payload"
+          cp -R "$APP" "$STAGE/Payload/"
+          IPA_NAME="RP-Hub-${APP_VERSION}-unsigned-codemagic-${BUILD_NUMBER:-1}.ipa"
+          IPA="$CM_BUILD_DIR/$IPA_NAME"
+          (cd "$STAGE" && zip -qry "$IPA" Payload -x '*.DS_Store')
+          echo "IPA: $IPA_NAME ($(du -h "$IPA" | awk '{print $1}'))"
+          echo "SHA256: $(shasum -a 256 "$IPA" | awk '{print $1}')"
+    artifacts:
+      - RP-Hub-*.ipa
