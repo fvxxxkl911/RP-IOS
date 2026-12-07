@@ -21,7 +21,18 @@ workflows:
       - name: Unzip and locate project
         script: |
           set -euo pipefail
-          ZIPFILE="$(ls -t "$CM_BUILD_DIR"/RP-Hub-iOS-*.zip 2>/dev/null | head -n1)"
+          # 按版本号挑最新 zip（不能按修改时间：克隆下来各文件时间几乎一致，
+          # 1.2.12 会输给 1.2.8 这种按字典序更大的旧版）。
+          cd "$CM_BUILD_DIR"
+          ZIPFILE="$(python3 - <<'PY'
+          import glob, re
+          def key(p):
+              m = re.search(r'(\d+)\.(\d+)\.(\d+)', p)
+              return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
+          files = glob.glob('RP-Hub-iOS-*.zip')
+          print(max(files, key=key) if files else '')
+          PY
+          )"
           if [ -z "$ZIPFILE" ]; then
             echo "No RP-Hub-iOS-*.zip found in repository root."
             ls -la "$CM_BUILD_DIR"
@@ -187,5 +198,11 @@ workflows:
           (cd "$STAGE" && zip -qry "$IPA" Payload -x '*.DS_Store')
           echo "IPA: $IPA_NAME ($(du -h "$IPA" | awk '{print $1}'))"
           echo "SHA256: $(shasum -a 256 "$IPA" | awk '{print $1}')"
+          # 再包一层 zip 供手机端下载：.ipa 产物在手机上点开只会弹 OTA 安装框
+          # （未签名的装不上），.zip 产物才是普通文件下载，下完解压即得 IPA。
+          mkdir -p "$CM_BUILD_DIR/download"
+          (cd "$CM_BUILD_DIR" && zip -qry "download/${IPA_NAME%.ipa}.zip" "$IPA_NAME")
+          echo "Download zip: download/${IPA_NAME%.ipa}.zip"
     artifacts:
       - RP-Hub-*.ipa
+      - download/*.zip
